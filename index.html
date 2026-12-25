@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>VR Руки</title>
+<style>
+body{margin:0;background:#14222b;color:#eef4f2;font:16px system-ui,sans-serif;overflow:hidden;touch-action:none}
+canvas{display:block}video{display:none}
+#s{position:fixed;inset:0;overflow:auto;padding:20px;background:#14222b}
+button{font:inherit;font-weight:700;padding:14px 18px;margin:6px 8px 6px 0;border:0;border-radius:8px;background:#ffb547;color:#14222b}
+</style>
+<div id="s">
+<h2>VR Руки</h2>
+<p>Вставьте телефон в шлем горизонтально так, чтобы задняя камера была открыта.</p>
+<p>Щипок или кулак берёт предмет. Указательный палец нажимает кнопки. Бластер держите тремя пальцами, стреляет сгиб указательного.</p>
+<button id="vr">Войти в VR</button><button id="mono">Проверить без шлема</button>
+<p id="msg"></p>
+</div>
+<video id="v" playsinline muted></video>
+<script type="module">
+const $=id=>document.getElementById(id),msg=t=>$('msg').textContent=t;
+let T,det,R,scene,head,camL,camR,stereo,hud,menu,door,btns=[],objs=[],hands=[];
+const cfg={ipd:.063,zoom:1,sens:1.2,hq:true};
+let ori=null,yaw0=0,lastVT=-1,last=0,scroll=0;
+const video=$('v');
+addEventListener('error',e=>{$('s').style.display='';msg('Ошибка: '+e.message)});
+
+$('vr').onclick=()=>start(true);$('mono').onclick=()=>start(false);
+
+async function start(s){
+ stereo=s;msg('Загрузка камеры и модели рук…');
+ try{
+  if(s){await document.documentElement.requestFullscreen?.().catch(()=>{});await screen.orientation?.lock?.('landscape').catch(()=>{});}
+  await window.DeviceOrientationEvent?.requestPermission?.();
+  navigator.wakeLock?.request('screen').catch(()=>{});
+  video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:640,height:480}});
+  await video.play();
+  if(!det){
+   T=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+   const M=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+   const fs=await M.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+   const make=delegate=>M.HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate},runningMode:'VIDEO',numHands:2});
+   det=await make('GPU').catch(()=>make('CPU'));
+   init();
+  }
+  $('s').style.display='none';
+ }catch(e){$('s').style.display='';msg('Не запустилось: '+e.name+': '+e.message+(isSecureContext?'. Проверьте интернет и разрешение на камеру.':'. Откройте страницу по ссылке https://, а не из файла.'));}
+}
+
+const V=(x=0,y=0,z=0)=>new T.Vector3(x,y,z);
+const mat=(c,o={})=>new T.MeshStandardMaterial({color:c,roughness:.6,...o});
+function mesh(g,m,p,parent=scene){const o=new T.Mesh(g,m);if(p)o.position.set(...p);o.castShadow=o.receiveShadow=true;parent.add(o);return o}
+const box=(w,h,d,c,p,par)=>mesh(new T.BoxGeometry(w,h,d),mat(c),p,par);
+
+function tex(base,line,n){
+ const c=document.createElement('canvas');c.width=c.height=256;const x=c.getContext('2d');
+ x.fillStyle=base;x.fillRect(0,0,256,256);
+ for(let i=0;i<700;i++){x.fillStyle=line;x.globalAlpha=Math.random()*.25;x.fillRect(Math.random()*256,Math.random()*256,30+Math.random()*60,1)}
+ const t=new T.CanvasTexture(c);t.wrapS=t.wrapT=T.RepeatWrapping;t.repeat.set(n,n);t.colorSpace=T.SRGBColorSpace;return t}
+
+function label(w,h,text,par,p){
+ const c=document.createElement('canvas');c.width=512;c.height=Math.round(512*h/w);
+ const x=c.getContext('2d'),t=new T.CanvasTexture(c);t.colorSpace=T.SRGBColorSpace;
+ const m=mesh(new T.PlaneGeometry(w,h),new T.MeshBasicMaterial({map:t}),p,par);
+ m.castShadow=false;m.userData={w,h};
+ m.set=s=>{if(s===m.text)return;m.text=s;x.fillStyle='#14222b';x.fillRect(0,0,c.width,c.height);x.fillStyle='#eef4f2';x.textAlign='center';x.textBaseline='middle';x.font=`bold ${Math.min(c.height*.55,52)}px sans-serif`;x.fillText(s,256,c.height/2,490);t.needsUpdate=true};
+ m.set(text);return m}
+
+function button(w,h,text,par,p,fn){const m=label(w,h,text,par,p);btns.push({m,fn,in:false,t:0});return m}
+
+function add(m,r,o={}){const it={m,r,v:V(),held:null,home:m.position.clone(),...o};objs.push(it);return it}
+
+function reset(){for(const o of [...objs]){if(o.ttl){scene.remove(o.m);objs.splice(objs.indexOf(o),1);continue}o.m.position.copy(o.home);o.m.quaternion.identity();o.v.set(0,0,0)}door.rotation.y=0}
+
+const rows=[['IPD +',()=>cfg.ipd+=.002],['IPD −',()=>cfg.ipd-=.002],['Масштаб +',()=>cfg.zoom+=.05],['Масштаб −',()=>cfg.zoom=Math.max(.6,cfg.zoom-.05)],['Чувствит. +',()=>cfg.sens+=.1],['Чувствит. −',()=>cfg.sens=Math.max(.5,cfg.sens-.1)],['Качество графики',()=>{cfg.hq=!cfg.hq;quality()}],['Калибровать взгляд',()=>calibrate()],['Сбросить предметы',reset]];
+
+function quality(){R.setPixelRatio(cfg.hq?Math.min(devicePixelRatio,1.75):1);R.shadowMap.enabled=cfg.hq;R.setSize(innerWidth,innerHeight);scene.traverse(o=>{if(o.material)o.material.needsUpdate=true})}
+function calibrate(){const f=V(0,0,-1).applyQuaternion(head.quaternion);yaw0-=Math.atan2(-f.x,-f.z)}
+
+function init(){
+ R=new T.WebGLRenderer({antialias:true});document.body.prepend(R.domElement);
+ scene=new T.Scene();scene.background=new T.Color('#9cc7d6');
+ head=new T.Group();head.position.set(0,1.5,0);scene.add(head);
+ camL=new T.PerspectiveCamera(80,1,.02,30);camR=camL.clone();head.add(camL,camR);
+ scene.add(new T.HemisphereLight('#ffffff','#5a4a3a',1.4));
+ const sun=new T.DirectionalLight('#fff2dd',1.8);sun.position.set(1,3,1);sun.castShadow=true;
+ Object.assign(sun.shadow.camera,{left:-2,right:2,top:2,bottom:-2});scene.add(sun);
+ const floor=mesh(new T.PlaneGeometry(6,6),mat('#fff',{map:tex('#8a6a4c','#3b2a1c',4)}));floor.rotation.x=-Math.PI/2;
+ mesh(new T.BoxGeometry(1.1,.05,.5),mat('#fff',{map:tex('#c49a6c','#5d3f24',1)}),[0,1.025,-.45]);
+ for(const x of[-.5,.5])for(const z of[-.25,-.65])box(.05,1,.05,'#4a3524',[x,.5,z]);
+ ['#e4572e','#17bebb','#ffc914'].forEach((c,i)=>add(box(.08,.08,.08,c,[-.28+i*.12,1.09,-.42]),.045));
+ add(mesh(new T.SphereGeometry(.05,24,16),mat('#2e933c',{roughness:.3}),[.12,1.1,-.36]),.05);
+ const gun=new T.Group();gun.position.set(.02,1.1,-.58);scene.add(gun);
+ box(.035,.16,.035,'#334',[0,.02,0],gun);box(.04,.04,.09,'#e4572e',[0,-.05,.04],gun);
+ add(gun,.05,{gun:true});
+ // шкафчик с дверцей
+ box(.22,.24,.02,'#6b4a30',[.4,1.17,-.62]);
+ for(const x of[.29,.51])box(.02,.24,.14,'#6b4a30',[x,1.17,-.55]);
+ box(.24,.02,.14,'#6b4a30',[.4,1.3,-.55]);
+ door=new T.Group();door.position.set(.5,1.17,-.475);scene.add(door);
+ box(.2,.23,.015,'#a8744a',[-.1,0,0],door);
+ door.knob=mesh(new T.SphereGeometry(.018),mat('#ffd700',{metalness:.7}),[-.17,0,.025],door);
+ add(mesh(new T.SphereGeometry(.035),mat('#c44eff'),[.4,1.09,-.55]),.035);
+ // физическая кнопка и меню
+ menu=new T.Group();menu.position.set(0,1.42,-.6);scene.add(menu);menu.visible=false;
+ button(.14,.07,'МЕНЮ',scene,[-.43,1.1,-.38],()=>menu.visible=!menu.visible).rotation.x=-1;
+ menu.rows=[0,1,2,3].map(i=>button(.3,.055,'',menu,[0,.1-i*.065,0],()=>rows[(Math.round(scroll)+i)%rows.length][1]()));
+ label(.3,.04,'Прокрутка: щипок и вверх/вниз',menu,[0,.165,0]);
+ button(.3,.05,'Закрыть',menu,[0,-.165,0],()=>menu.visible=false);
+ hud=label(.3,.035,'',head,[0,-.2,-.55]);
+ // руки
+ const skin=mat('#e8b08c'),ball=new T.SphereGeometry(1,10,8),cyl=new T.CylinderGeometry(1,1,1,8);
+ const links='0-1,1-2,2-3,3-4,0-5,5-6,6-7,7-8,9-10,10-11,11-12,13-14,14-15,15-16,0-17,17-18,18-19,19-20,5-9,9-13,13-17'.split(',').map(s=>s.split('-').map(Number));
+ for(let h=0;h<2;h++){
+  const g=new T.Group();scene.add(g);g.visible=false;
+  const j=Array.from({length:21},(_,i)=>{const m=mesh(ball,skin,null,g);m.scale.setScalar(i%4==0&&i?.008:.011);return m});
+  const b=links.map(()=>mesh(cyl,skin,null,g));
+  hands.push({g,j,b,links,p:j.map(m=>m.position),q:new T.Quaternion(),vel:V(),prev:V(),held:null,pinch:false,grab:false,idx:true,seen:0,fresh:true,name:''});
+ }
+ addEventListener('deviceorientation',e=>{if(e.alpha!=null)ori=e});
+ addEventListener('resize',()=>R.setSize(innerWidth,innerHeight));
+ quality();R.setAnimationLoop(loop);
+}
+
+function track(now){
+ if(video.currentTime===lastVT)return;lastVT=video.currentTime;
+ const r=det.detectForVideo(video,now),W=video.videoWidth,H=video.videoHeight,f=Math.max(W,H)/2/Math.tan(35*Math.PI/180);
+ const used=new Set();
+ r.landmarks.forEach((lm,n)=>{
+  let i=r.handednesses[n][0].categoryName==='Left'?0:1;if(used.has(i))i=1-i;used.add(i);
+  const h=hands[i],w=r.worldLandmarks[n];
+  // глубина по видимому размеру ладони
+  let real=0,px=0;for(const[a,b]of[[0,5],[0,17],[5,17],[0,9]]){real+=Math.hypot(w[a].x-w[b].x,w[a].y-w[b].y);px+=Math.hypot((lm[a].x-lm[b].x)*W,(lm[a].y-lm[b].y)*H)}
+  const Z=f*real/px,o=V((lm[0].x-.5)*W*Z/f*cfg.sens,-(lm[0].y-.5)*H*Z/f*cfg.sens,-Z);
+  head.updateMatrixWorld();
+  w.forEach((q,k)=>{const t=head.localToWorld(V(q.x-w[0].x,-(q.y-w[0].y),-(q.z-w[0].z)).add(o));h.p[k].lerp(t,h.fresh?1:.55)});
+  h.fresh=false;h.seen=now;
+ });
+}
+
+function gestures(h){
+ const p=h.p,palm=p[0].distanceTo(p[9]),d=p[4].distanceTo(p[8])/palm;
+ const ext=[8,12,16,20].map(t=>p[t].distanceTo(p[0])>p[t-2].distanceTo(p[0])*1.15);
+ h.pinch=d<(h.pinch?.5:.3);
+ const three=!ext[1]&&!ext[2]&&!ext[3],fist=three&&!ext[0];
+ h.idx=ext[0];
+ h.grab=h.pinch||three&&!(ext[0]&&!h.held);
+ h.name=fist?'кулак':h.pinch?'щипок':ext.every(Boolean)?'ладонь':three&&ext[0]?'указатель':'рука';
+ const y=p[9].clone().sub(p[0]).normalize(),z=p[5].clone().sub(p[17]).cross(y).normalize(),x=y.clone().cross(z);
+ h.q.setFromRotationMatrix(new T.Matrix4().makeBasis(x,y,z));
+}
+
+function hand(h,dt,now){
+ const live=now-h.seen<250;h.g.visible=live;
+ if(!live){if(h.held&&h.held!==door)h.held.held=null;h.held=null;h.grab=h.pinch=false;h.fresh=true;return}
+ const was=h.grab,wasIdx=h.idx,wasPinch=h.pinch;gestures(h);
+ h.links.forEach(([a,b],i)=>{const m=h.b[i],v=h.p[b].clone().sub(h.p[a]),l=v.length();m.position.copy(h.p[a]).addScaledVector(v,.5);m.scale.set(.0085,l,.0085);m.quaternion.setFromUnitVectors(V(0,1,0),v.normalize())});
+ const at=h.pinch?h.p[4].clone().add(h.p[8]).multiplyScalar(.5):h.p[9].clone();
+ h.vel.lerp(at.clone().sub(h.prev).divideScalar(dt),.4);h.prev.copy(at);
+ if(h.grab&&!was&&!h.held){
+  let best=null,bd=.07;
+  for(const o of objs){const d=o.m.position.distanceTo(at)-o.r;if(!o.held&&!o.ttl&&d<bd){best=o;bd=d}}
+  if(best){h.held=best;best.held=h;best.off=h.q.clone().invert().multiply(best.m.quaternion)}
+  else if(door.knob.getWorldPosition(V()).distanceTo(at)<.08)h.held=door;
+ }
+ if(!h.grab&&h.held){const o=h.held;if(o!==door){o.held=null;o.v.copy(h.vel).clampLength(0,4)}h.held=null}
+ const o=h.held;
+ if(o===door)door.rotation.y=Math.min(1.9,Math.max(0,Math.atan2(at.z-door.position.z,door.position.x-at.x)));
+ else if(o){o.m.position.copy(at);o.m.quaternion.copy(h.q);if(!o.gun)o.m.quaternion.multiply(o.off);
+  else if(wasIdx&&!h.idx){const dir=V(0,1,0).applyQuaternion(h.q);const b=add(mesh(new T.SphereGeometry(.012),mat('#fff',{emissive:'#ffb547'}),at.clone().addScaledVector(dir,.13).toArray()),.012,{ttl:2});b.v.copy(dir).multiplyScalar(4)}}
+ // прокрутка меню щипком
+ if(menu.visible&&h.pinch&&!h.held){const l=menu.worldToLocal(at.clone());if(Math.abs(l.x)<.18&&Math.abs(l.y)<.17&&Math.abs(l.z)<.1){if(wasPinch&&h.sy!=null)scroll=(scroll+(l.y-h.sy)/.06+rows.length)%rows.length;h.sy=l.y}}else h.sy=null;
+}
+
+function press(now){
+ for(const b of btns){
+  if(b.m.parent===menu&&!menu.visible)continue;
+  let touch=false,hover=false;
+  for(const h of hands){if(!h.g.visible||h.pinch||h.held)continue;const l=b.m.worldToLocal(h.p[8].clone()),{w,h:ht}=b.m.userData;
+   if(Math.abs(l.x)<w/2&&Math.abs(l.y)<ht/2){hover||=Math.abs(l.z)<.1;touch||=Math.abs(l.z)<.025}}
+  b.m.material.color.set(touch?'#ffb547':hover?'#9fe8d8':'#ffffff');
+  if(touch&&!b.in&&now-b.t>500){b.t=now;navigator.vibrate?.(30);b.fn()}
+  b.in=touch;
+ }
+}
+
+function physics(dt){
+ for(const o of [...objs]){
+  if(o.ttl&&(o.ttl-=dt)<=0){scene.remove(o.m);objs.splice(objs.indexOf(o),1);continue}
+  if(o.held)continue;
+  const p=o.m.position,was=p.y-o.r;o.v.y-=(o.ttl?1:9.8)*dt;p.addScaledVector(o.v,dt);
+  const table=Math.abs(p.x)<.55&&p.z>-.7&&p.z<-.2&&was>=1.03,fl=table?1.05:0;
+  if(p.y-o.r<fl){p.y=fl+o.r;o.v.y=o.v.y<-.4?-o.v.y*.35:0;o.v.x*=.9;o.v.z*=.9}
+  for(const a of['x','z'])if(Math.abs(p[a])>2.9){p[a]=Math.sign(p[a])*2.9;o.v[a]*=-.5}
+  for(const q of objs){if(q===o)continue;const n=p.clone().sub(q.m.position),d=n.length(),m=o.r+q.r;if(d&&d<m){n.divideScalar(d);p.addScaledVector(n,(m-d)*.5);o.v.addScaledVector(n,.15);if(!q.held){q.m.position.addScaledVector(n,(d-m)*.5);q.v.addScaledVector(n,-.15)}}}
+  if(!o.ttl)for(const h of hands){if(!h.g.visible||h.grab)continue;for(const j of h.p){const n=p.clone().sub(j),d=n.length(),m=o.r+.01;if(d&&d<m){p.addScaledVector(n.divideScalar(d),m-d);o.v.addScaledVector(n,.08).addScaledVector(h.vel,.05)}}}
+ }
+}
+
+const zee=()=>V(0,0,1);
+function loop(now){
+ const dt=Math.min((now-last)/1000||.016,.033);last=now;
+ if(ori){const k=Math.PI/180;
+  head.quaternion.setFromEuler(new T.Euler(ori.beta*k,ori.alpha*k,-ori.gamma*k,'YXZ'))
+   .multiply(new T.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2))
+   .multiply(new T.Quaternion().setFromAxisAngle(zee(),-(screen.orientation?.angle||0)*k))
+   .premultiply(new T.Quaternion().setFromAxisAngle(V(0,1,0),yaw0));
+  if(!loop.cal){loop.cal=true;calibrate()}}
+ track(now);
+ for(const h of hands)hand(h,dt,now);
+ press(now);physics(dt);
+ menu.rows.forEach((m,i)=>m.set(rows[(Math.round(scroll)+i)%rows.length][0]));
+ const seen=hands.filter(h=>h.g.visible);
+ hud.set(seen.length?seen.map(h=>h.name).join(' | '):'Покажите руки камере');
+ const W=innerWidth,H=innerHeight,w=stereo?W/2:W;
+ for(const c of[camL,camR]){c.aspect=w/H;c.zoom=cfg.zoom;c.updateProjectionMatrix()}
+ camL.position.x=stereo?-cfg.ipd/2:0;camR.position.x=cfg.ipd/2;
+ R.setScissorTest(true);
+ (stereo?[camL,camR]:[camL]).forEach((c,i)=>{R.setViewport(i*w,0,w,H);R.setScissor(i*w,0,w,H);R.render(scene,c)});
+}
+</script>
+</html>
